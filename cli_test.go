@@ -1,0 +1,554 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type recordedReq struct {
+	Method string
+	Path   string
+	Query  string
+	Auth   string
+	Body   string
+}
+
+type fakeAPI struct {
+	t        *testing.T
+	srv      *httptest.Server
+	mu       sync.Mutex
+	reqs     []recordedReq
+	handlers map[string]func(w http.ResponseWriter, r *http.Request, body string)
+}
+
+func newFakeAPI(t *testing.T) *fakeAPI {
+	t.Helper()
+	f := &fakeAPI{t: t, handlers: map[string]func(http.ResponseWriter, *http.Request, string){}}
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		f.mu.Lock()
+		f.reqs = append(f.reqs, recordedReq{
+			Method: r.Method,
+			Path:   r.URL.Path,
+			Query:  r.URL.RawQuery,
+			Auth:   r.Header.Get("Authorization"),
+			Body:   string(body),
+		})
+		f.mu.Unlock()
+		key := r.Method + " " + r.URL.Path
+		if h, ok := f.handlers[key]; ok {
+			h(w, r, string(body))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(404)
+		_, _ = w.Write([]byte(`{"message":"no handler for ` + key + `"}`))
+	}))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeAPI) on(method, path string, h func(w http.ResponseWriter, r *http.Request, body string)) {
+	f.handlers[method+" "+path] = h
+}
+
+func (f *fakeAPI) json(method, path string, status int, body string) {
+	f.on(method, path, func(w http.ResponseWriter, r *http.Request, _ string) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	})
+}
+
+func (f *fakeAPI) requests() []recordedReq {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]recordedReq(nil), f.reqs...)
+}
+
+func (f *fakeAPI) find(method, path string) []recordedReq {
+	var out []recordedReq
+	for _, r := range f.requests() {
+		if r.Method == method && r.Path == path {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// setupCLI points zb at a temp config file and a fake API, capturing output
+// and replacing sleep so the poll loop does not wait.
+func setupCLI(t *testing.T, api *fakeAPI) (configFile string) {
+	t.Helper()
+	dir := t.TempDir()
+	configFile = filepath.Join(dir, "zb", "config.json")
+	t.Setenv("ZB_CONFIG", configFile)
+	t.Setenv("ZB_BILLING_URL", api.srv.URL)
+	t.Setenv("ZB_PANEL_URL", api.srv.URL)
+	t.Setenv("ZB_BILLING_TOKEN", "")
+	t.Setenv("ZB_PANEL_KEY", "")
+
+	oldOut, oldErr, oldSleep := stdout, stderr, sleep
+	t.Cleanup(func() { stdout, stderr, sleep = oldOut, oldErr, oldSleep })
+	stdout = &bytes.Buffer{}
+	stderr = &bytes.Buffer{}
+	sleep = func(time.Duration) {}
+	return configFile
+}
+
+func outText() string { return stdout.(*bytes.Buffer).String() }
+func errText() string { return stderr.(*bytes.Buffer).String() }
+
+func TestDeviceLoginCreatesPanelKeyAndSavesConfig(t *testing.T) {
+	api := newFakeAPI(t)
+	configFile := setupCLI(t, api)
+
+	token := "zbt_device_minted_token_abcdefghijklmnop"
+	panelToken := "ptlc_abcdefghijk0123456789abcdef0123456789abcdef"
+	polls := 0
+	linked := false
+	api.json("POST", "/api/auth/device/code", 200, `{
+		"device_code":"dev-secret","user_code":"ABCD-EFGH",
+		"verification_uri":"https://zero-bot.net/device",
+		"verification_uri_complete":"https://zero-bot.net/device?code=ABCD-EFGH",
+		"expires_in":600,"interval":5}`)
+	api.on("POST", "/api/auth/device/token", func(w http.ResponseWriter, r *http.Request, _ string) {
+		polls++
+		w.Header().Set("Content-Type", "application/json")
+		if polls == 1 {
+			w.WriteHeader(400)
+			_, _ = w.Write([]byte(`{"error":"authorization_pending","message":"Waiting for the sign-in to be approved in the browser."}`))
+			return
+		}
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{
+			"access_token":"` + token + `","token_type":"bearer","scope":"read",
+			"token_id":5,"prefix":"zbt_dev","name":"zb CLI · test",
+			"panel_key_requested":true,"panelUrl":"` + api.srv.URL + `",
+			"user":{"id":3,"email":"ghost@example.test","username":"ghost"}}`))
+	})
+	api.on("POST", "/api/auth/me/ptero/api-keys", func(w http.ResponseWriter, r *http.Request, _ string) {
+		w.Header().Set("Content-Type", "application/json")
+		if !linked {
+			w.WriteHeader(400)
+			_, _ = w.Write([]byte(`{"message":"No linked Pterodactyl account found. Link it first."}`))
+			return
+		}
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"key":{"identifier":"ptlc_abcdefghijk"},"token":"` + panelToken + `","panelUrl":"` + api.srv.URL + `"}`))
+	})
+	api.on("POST", "/api/auth/me/ptero/link", func(w http.ResponseWriter, r *http.Request, _ string) {
+		linked = true
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"message":"Successfully linked Pterodactyl account"}`))
+	})
+
+	code := run([]string{"login", "--no-browser", "--name", "zb CLI · test"})
+	if code != 0 {
+		t.Fatalf("zb login exit %d: %s", code, errText())
+	}
+
+	// The CLI told the customer the code and never printed the token.
+	if !strings.Contains(errText(), "ABCD-EFGH") {
+		t.Errorf("stderr did not show the user code: %s", errText())
+	}
+	if strings.Contains(errText()+outText(), token) || strings.Contains(errText()+outText(), panelToken) {
+		t.Errorf("a secret was printed: %s / %s", errText(), outText())
+	}
+	if polls != 2 {
+		t.Errorf("polled %d times, want 2", polls)
+	}
+
+	// The panel key flow linked first, then created the key with the zbt_ token.
+	createCalls := api.find("POST", "/api/auth/me/ptero/api-keys")
+	if len(createCalls) != 2 {
+		t.Fatalf("panel key calls = %d, want 2 (one 400 then retry)", len(createCalls))
+	}
+	if createCalls[1].Auth != "Bearer "+token {
+		t.Errorf("panel key call auth = %q", createCalls[1].Auth)
+	}
+	if !strings.Contains(createCalls[1].Body, `"description":"zb CLI · test"`) {
+		t.Errorf("panel key body = %s", createCalls[1].Body)
+	}
+	if len(api.find("POST", "/api/auth/me/ptero/link")) != 1 {
+		t.Errorf("the account was not linked before the retry")
+	}
+
+	// Config saved, 0600, with the token and the panel key.
+	info, err := os.Stat(configFile)
+	if err != nil {
+		t.Fatalf("config not saved: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("config mode = %o, want 600", info.Mode().Perm())
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BillingToken != token || cfg.PanelKey != panelToken || cfg.PanelKeyID != "ptlc_abcdefghijk" {
+		t.Errorf("config = %+v", cfg)
+	}
+	if cfg.UserEmail != "ghost@example.test" || cfg.TokenScope != "read" || cfg.TokenID != 5 {
+		t.Errorf("config = %+v", cfg)
+	}
+}
+
+func TestDeviceLoginDeniedAndManualToken(t *testing.T) {
+	api := newFakeAPI(t)
+	setupCLI(t, api)
+
+	api.json("POST", "/api/auth/device/code", 200, `{"device_code":"d","user_code":"ABCD-EFGH","verification_uri":"https://x/device","expires_in":60,"interval":1}`)
+	api.json("POST", "/api/auth/device/token", 400, `{"error":"access_denied","message":"The sign-in was denied in the browser."}`)
+	if code := run([]string{"login", "--no-browser"}); code != 1 {
+		t.Fatalf("denied login exit %d", code)
+	}
+	if !strings.Contains(errText(), "denied") {
+		t.Errorf("stderr = %s", errText())
+	}
+
+	// --token signs in without the device flow.
+	api.json("GET", "/api/auth/me", 200, `{"id":3,"email":"manual@example.test","username":"manual"}`)
+	if code := run([]string{"login", "--token", "zbt_manual_token_1234567890"}); code != 0 {
+		t.Fatalf("manual login exit %d: %s", code, errText())
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BillingToken != "zbt_manual_token_1234567890" || cfg.UserEmail != "manual@example.test" {
+		t.Errorf("config = %+v", cfg)
+	}
+	if len(api.find("POST", "/api/auth/device/code")) != 1 {
+		t.Errorf("manual login started a device flow")
+	}
+
+	// Not a zb token: refused before any request.
+	before := len(api.requests())
+	if code := run([]string{"login", "--token", "ptlc_nope"}); code != 1 {
+		t.Fatalf("bad token exit %d", code)
+	}
+	if len(api.requests()) != before {
+		t.Errorf("a bad token was sent to the API")
+	}
+}
+
+func TestAuthStatusAndLogout(t *testing.T) {
+	api := newFakeAPI(t)
+	configFile := setupCLI(t, api)
+
+	cfg := &Config{
+		BillingURL:   api.srv.URL,
+		PanelURL:     api.srv.URL,
+		BillingToken: "zbt_status_token_1234567890",
+		TokenID:      9,
+		TokenPrefix:  "zbt_status",
+		TokenScope:   "full",
+		TokenName:    "zb CLI · test",
+		UserEmail:    "status@example.test",
+		PanelKey:     "ptlc_abcdefghijk0123456789abcdef0123456789abcdef",
+		PanelKeyID:   "ptlc_abcdefghijk",
+	}
+	if err := saveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	if code := run([]string{"auth", "status"}); code != 0 {
+		t.Fatalf("auth status exit %d: %s", code, errText())
+	}
+	var status map[string]any
+	if err := json.Unmarshal([]byte(outText()), &status); err != nil {
+		t.Fatalf("status output is not JSON: %v (%s)", err, outText())
+	}
+	if status["loggedIn"] != true || status["email"] != "status@example.test" || status["scope"] != "full" || status["panelKey"] != true {
+		t.Errorf("status = %v", status)
+	}
+	if strings.Contains(outText(), cfg.BillingToken) || strings.Contains(outText(), cfg.PanelKey) {
+		t.Errorf("status leaks a secret: %s", outText())
+	}
+
+	api.json("DELETE", "/api/auth/tokens/9", 200, `{"message":"API token revoked"}`)
+	if code := run([]string{"auth", "logout"}); code != 0 {
+		t.Fatalf("auth logout exit %d: %s", code, errText())
+	}
+	if len(api.find("DELETE", "/api/auth/tokens/9")) != 1 {
+		t.Errorf("the token was not revoked on the server")
+	}
+	after, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.BillingToken != "" || after.TokenID != 0 || after.UserEmail != "" {
+		t.Errorf("billing token still in config: %+v", after)
+	}
+	if after.PanelKey == "" {
+		t.Errorf("auth logout removed the panel key too")
+	}
+	_ = configFile
+}
+
+func TestPanelCommands(t *testing.T) {
+	api := newFakeAPI(t)
+	setupCLI(t, api)
+	if err := saveConfig(&Config{
+		BillingURL: api.srv.URL, PanelURL: api.srv.URL,
+		BillingToken: "zbt_panel_cmd_token_1234567890",
+		PanelKey:     "ptlc_abcdefghijk0123456789abcdef0123456789abcdef",
+		PanelKeyID:   "ptlc_abcdefghijk",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	keyAuth := "Bearer ptlc_abcdefghijk0123456789abcdef0123456789abcdef"
+
+	api.json("GET", "/api/client", 200, `{"object":"list","data":[{"object":"server","attributes":{"identifier":"srv1","name":"bot"}}]}`)
+	api.json("GET", "/api/client/servers/srv1", 200, `{"object":"server","attributes":{"identifier":"srv1"}}`)
+	api.json("GET", "/api/client/servers/srv1/files/list", 200, `{"object":"list","data":[]}`)
+	api.json("GET", "/api/client/servers/srv1/files/contents", 200, `hello file`)
+	api.json("POST", "/api/client/servers/srv1/files/write", 204, ``)
+	api.json("POST", "/api/client/servers/srv1/files/delete", 204, ``)
+	api.json("POST", "/api/client/servers/srv1/power", 204, ``)
+	api.json("POST", "/api/client/servers/srv1/command", 204, ``)
+	api.json("GET", "/api/client/servers/srv1/resources", 200, `{"object":"stats","attributes":{"current_state":"running"}}`)
+
+	if code := run([]string{"panel", "servers"}); code != 0 {
+		t.Fatalf("panel servers exit %d: %s", code, errText())
+	}
+	if !strings.Contains(outText(), "srv1") {
+		t.Errorf("servers output = %s", outText())
+	}
+	if got := api.find("GET", "/api/client"); len(got) != 1 || got[0].Auth != keyAuth {
+		t.Errorf("panel servers calls = %+v", got)
+	}
+
+	if code := run([]string{"panel", "power", "srv1", "restart"}); code != 0 {
+		t.Fatalf("power exit %d: %s", code, errText())
+	}
+	powerCalls := api.find("POST", "/api/client/servers/srv1/power")
+	if len(powerCalls) != 1 || !strings.Contains(powerCalls[0].Body, `"signal":"restart"`) {
+		t.Errorf("power calls = %+v", powerCalls)
+	}
+
+	// kill needs --yes and is refused without it.
+	if code := run([]string{"panel", "power", "srv1", "kill"}); code != 1 {
+		t.Fatalf("kill without --yes exit %d", code)
+	}
+	if len(api.find("POST", "/api/client/servers/srv1/power")) != 1 {
+		t.Errorf("kill was sent without --yes")
+	}
+	if code := run([]string{"panel", "power", "srv1", "kill", "--yes"}); code != 0 {
+		t.Fatalf("kill --yes exit %d: %s", code, errText())
+	}
+
+	if code := run([]string{"panel", "command", "srv1", "say", "hello"}); code != 0 {
+		t.Fatalf("command exit %d: %s", code, errText())
+	}
+	cmds := api.find("POST", "/api/client/servers/srv1/command")
+	if len(cmds) != 1 || !strings.Contains(cmds[0].Body, `"command":"say hello"`) {
+		t.Errorf("command calls = %+v", cmds)
+	}
+
+	if code := run([]string{"panel", "files", "ls", "srv1", "--dir", "/plugins"}); code != 0 {
+		t.Fatalf("files ls exit %d: %s", code, errText())
+	}
+	ls := api.find("GET", "/api/client/servers/srv1/files/list")
+	if len(ls) != 1 || !strings.Contains(ls[0].Query, "directory=%2Fplugins") {
+		t.Errorf("files ls calls = %+v", ls)
+	}
+
+	if code := run([]string{"panel", "files", "read", "srv1", "/server.properties"}); code != 0 {
+		t.Fatalf("files read exit %d: %s", code, errText())
+	}
+	if !strings.Contains(outText(), "hello file") {
+		t.Errorf("files read output = %s", outText())
+	}
+
+	if code := run([]string{"panel", "files", "write", "srv1", "/a.txt", "--content", "new text"}); code != 0 {
+		t.Fatalf("files write exit %d: %s", code, errText())
+	}
+	writes := api.find("POST", "/api/client/servers/srv1/files/write")
+	if len(writes) != 1 || writes[0].Body != "new text" || !strings.Contains(writes[0].Query, "file=%2Fa.txt") {
+		t.Errorf("files write calls = %+v", writes)
+	}
+
+	// delete needs --yes and sends root + files.
+	if code := run([]string{"panel", "files", "delete", "srv1", "/a.txt"}); code != 1 {
+		t.Fatalf("files delete without --yes exit %d", code)
+	}
+	if code := run([]string{"panel", "files", "delete", "srv1", "/a.txt", "/b.txt", "--yes"}); code != 0 {
+		t.Fatalf("files delete exit %d: %s", code, errText())
+	}
+	dels := api.find("POST", "/api/client/servers/srv1/files/delete")
+	if len(dels) != 1 || !strings.Contains(dels[0].Body, `"/a.txt"`) || !strings.Contains(dels[0].Body, `"/b.txt"`) || !strings.Contains(dels[0].Body, `"root":"/"`) {
+		t.Errorf("files delete calls = %+v", dels)
+	}
+
+	if code := run([]string{"panel", "resources", "srv1"}); code != 0 {
+		t.Fatalf("resources exit %d: %s", code, errText())
+	}
+	if !strings.Contains(outText(), "running") {
+		t.Errorf("resources output = %s", outText())
+	}
+}
+
+func TestBillingCommandsAndPanelKeyManagement(t *testing.T) {
+	api := newFakeAPI(t)
+	setupCLI(t, api)
+	token := "zbt_billing_cmd_token_1234567890"
+	if err := saveConfig(&Config{
+		BillingURL: api.srv.URL, PanelURL: api.srv.URL,
+		BillingToken: token, TokenID: 1, TokenPrefix: "zbt_bill",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	auth := "Bearer " + token
+
+	api.json("GET", "/api/servers", 200, `[{"id":11,"identifier":"srv1","name":"bot"}]`)
+	api.json("GET", "/api/servers/11", 200, `{"id":11,"identifier":"srv1"}`)
+	api.json("GET", "/api/auth/me", 200, `{"email":"c@example.test","credits":120.5,"creditsMinor":12050,"aiCredits":0}`)
+	api.json("GET", "/api/user/accounting/transactions", 200, `[{"id":1,"amount":-50}]`)
+	api.json("GET", "/api/payment/invoices", 200, `[{"id":7,"status":"paid"}]`)
+	api.json("GET", "/api/payment/invoices/7", 200, `{"id":7,"status":"paid"}`)
+	api.json("GET", "/api/tickets", 200, `{"data":[{"id":3,"subject":"help"}]}`)
+	api.json("GET", "/api/tickets/3", 200, `{"id":3,"subject":"help","replies":[]}`)
+	api.json("POST", "/api/tickets", 200, `{"id":4,"subject":"new"}`)
+	api.json("POST", "/api/tickets/3/replies", 200, `{"message":"ok"}`)
+	api.json("GET", "/api/auth/me/ptero/api-keys", 200, `{"keys":[{"identifier":"ptlc_abcdefghijk"}],"panelUrl":"https://panel.example.test"}`)
+	api.json("POST", "/api/auth/me/ptero/api-keys", 200, `{"key":{"identifier":"ptlc_zzzzzzzzzzz"},"token":"ptlc_zzzzzzzzzzzsecret","panelUrl":"https://panel.example.test"}`)
+	api.json("DELETE", "/api/auth/me/ptero/api-keys/ptlc_abcdefghijk", 200, `{"message":"API key revoked."}`)
+
+	cases := [][]string{
+		{"servers"},
+		{"server", "11"},
+		{"wallet"},
+		{"invoices"},
+		{"invoice", "7"},
+		{"tickets"},
+		{"ticket", "3"},
+		{"ticket", "create", "--subject", "new", "--message", "hello", "--priority", "high", "--server", "11"},
+		{"ticket", "reply", "3", "--message", "ok"},
+		{"panel-keys", "list"},
+		{"panel-keys", "create", "--description", "ci", "--ips", "203.0.113.7,198.51.100.0/24"},
+		{"panel-keys", "revoke", "ptlc_abcdefghijk", "--yes"},
+	}
+	for _, args := range cases {
+		if code := run(args); code != 0 {
+			t.Fatalf("%v: exit %d: %s", args, code, errText())
+		}
+		if strings.TrimSpace(outText()) == "" {
+			t.Errorf("%v printed nothing", args)
+		}
+	}
+
+	for _, c := range []struct{ method, path string }{
+		{"GET", "/api/servers"},
+		{"GET", "/api/servers/11"},
+		{"GET", "/api/payment/invoices"},
+		{"GET", "/api/tickets/3"},
+		{"GET", "/api/auth/me/ptero/api-keys"},
+	} {
+		got := api.find(c.method, c.path)
+		if len(got) == 0 || got[0].Auth != auth {
+			t.Errorf("%s %s calls = %+v", c.method, c.path, got)
+		}
+	}
+
+	created := api.find("POST", "/api/tickets")
+	if len(created) != 1 || !strings.Contains(created[0].Body, `"subject":"new"`) || !strings.Contains(created[0].Body, `"serverId":11`) || !strings.Contains(created[0].Body, `"priority":"high"`) {
+		t.Errorf("ticket create body = %+v", created)
+	}
+	replies := api.find("POST", "/api/tickets/3/replies")
+	if len(replies) != 1 || !strings.Contains(replies[0].Body, `"message":"ok"`) {
+		t.Errorf("ticket reply body = %+v", replies)
+	}
+	keyCreate := api.find("POST", "/api/auth/me/ptero/api-keys")
+	if len(keyCreate) != 1 || !strings.Contains(keyCreate[0].Body, `"description":"ci"`) || !strings.Contains(keyCreate[0].Body, `203.0.113.7`) {
+		t.Errorf("panel key create body = %+v", keyCreate)
+	}
+	if len(api.find("DELETE", "/api/auth/me/ptero/api-keys/ptlc_abcdefghijk")) != 1 {
+		t.Errorf("panel key revoke was not sent")
+	}
+
+	// revoke needs --yes.
+	if code := run([]string{"panel-keys", "revoke", "ptlc_abcdefghijk"}); code != 1 {
+		t.Fatalf("panel-keys revoke without --yes exit %d", code)
+	}
+}
+
+func TestPanelLinkWithKeyAndLogout(t *testing.T) {
+	api := newFakeAPI(t)
+	setupCLI(t, api)
+	if err := saveConfig(&Config{BillingURL: api.srv.URL, PanelURL: api.srv.URL}); err != nil {
+		t.Fatal(err)
+	}
+	key := "ptlc_abcdefghijk0123456789abcdef0123456789abcdef"
+	api.json("GET", "/api/client/account", 200, `{"object":"user","attributes":{"email":"c@example.test"}}`)
+	api.json("DELETE", "/api/auth/me/ptero/api-keys/ptlc_abcdefghijk", 200, `{"message":"API key revoked."}`)
+
+	if code := run([]string{"panel", "link", "--key", key}); code != 0 {
+		t.Fatalf("panel link --key exit %d: %s", code, errText())
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PanelKey != key || cfg.PanelKeyID != "ptlc_abcdefghijk" {
+		t.Errorf("config = %+v", cfg)
+	}
+	acct := api.find("GET", "/api/client/account")
+	if len(acct) != 1 || acct[0].Auth != "Bearer "+key {
+		t.Errorf("account call = %+v", acct)
+	}
+
+	// A billing token present: panel logout revokes the key on the server.
+	cfg.BillingToken = "zbt_link_token_1234567890"
+	if err := saveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"panel", "logout"}); code != 0 {
+		t.Fatalf("panel logout exit %d: %s", code, errText())
+	}
+	if len(api.find("DELETE", "/api/auth/me/ptero/api-keys/ptlc_abcdefghijk")) != 1 {
+		t.Errorf("panel logout did not revoke the key")
+	}
+	after, _ := loadConfig()
+	if after.PanelKey != "" || after.PanelKeyID != "" {
+		t.Errorf("panel key still in config: %+v", after)
+	}
+}
+
+func TestEnvOverridesConfig(t *testing.T) {
+	api := newFakeAPI(t)
+	setupCLI(t, api)
+	if err := saveConfig(&Config{
+		BillingURL: "https://from-config.invalid", PanelURL: "https://from-config.invalid",
+		BillingToken: "zbt_config_token", PanelKey: "ptlc_config_key",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ZB_BILLING_TOKEN", "zbt_env_token")
+	t.Setenv("ZB_PANEL_KEY", "ptlc_env_key")
+	t.Setenv("ZB_BILLING_URL", api.srv.URL)
+	t.Setenv("ZB_PANEL_URL", api.srv.URL)
+
+	api.json("GET", "/api/servers", 200, `[]`)
+	if code := run([]string{"servers"}); code != 0 {
+		t.Fatalf("servers exit %d: %s", code, errText())
+	}
+	got := api.find("GET", "/api/servers")
+	if len(got) != 1 || got[0].Auth != "Bearer zbt_env_token" {
+		t.Errorf("env token was not used: %+v", got)
+	}
+	cfg, _ := loadConfig()
+	if cfg.billingURL() != api.srv.URL || cfg.panelKey() != "ptlc_env_key" {
+		t.Errorf("effective config = %s / %s", cfg.billingURL(), cfg.panelKey())
+	}
+}
