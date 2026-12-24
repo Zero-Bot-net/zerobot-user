@@ -115,7 +115,6 @@ func TestDeviceLoginCreatesPanelKeyAndSavesConfig(t *testing.T) {
 	token := "zbt_device_minted_token_abcdefghijklmnop"
 	panelToken := "ptlc_abcdefghijk0123456789abcdef0123456789abcdef"
 	polls := 0
-	linked := false
 	api.json("POST", "/api/auth/device/code", 200, `{
 		"device_code":"dev-secret","user_code":"ABCD-EFGH",
 		"verification_uri":"https://zero-bot.net/device",
@@ -133,23 +132,9 @@ func TestDeviceLoginCreatesPanelKeyAndSavesConfig(t *testing.T) {
 		_, _ = w.Write([]byte(`{
 			"access_token":"` + token + `","token_type":"bearer","scope":"read",
 			"token_id":5,"prefix":"zbt_dev","name":"zb CLI · test",
-			"panel_key_requested":true,"panelUrl":"` + api.srv.URL + `",
+			"panel_key_requested":true,"panel_key":"` + panelToken + `",
+			"panel_key_identifier":"ptlc_abcdefghijk","panelUrl":"` + api.srv.URL + `",
 			"user":{"id":3,"email":"ghost@example.test","username":"ghost"}}`))
-	})
-	api.on("POST", "/api/auth/me/ptero/api-keys", func(w http.ResponseWriter, r *http.Request, _ string) {
-		w.Header().Set("Content-Type", "application/json")
-		if !linked {
-			w.WriteHeader(400)
-			_, _ = w.Write([]byte(`{"message":"No linked Pterodactyl account found. Link it first."}`))
-			return
-		}
-		w.WriteHeader(200)
-		_, _ = w.Write([]byte(`{"key":{"identifier":"ptlc_abcdefghijk"},"token":"` + panelToken + `","panelUrl":"` + api.srv.URL + `"}`))
-	})
-	api.on("POST", "/api/auth/me/ptero/link", func(w http.ResponseWriter, r *http.Request, _ string) {
-		linked = true
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"message":"Successfully linked Pterodactyl account"}`))
 	})
 
 	code := run([]string{"login", "--no-browser", "--name", "zb CLI · test"})
@@ -168,19 +153,13 @@ func TestDeviceLoginCreatesPanelKeyAndSavesConfig(t *testing.T) {
 		t.Errorf("polled %d times, want 2", polls)
 	}
 
-	// The panel key flow linked first, then created the key with the zbt_ token.
-	createCalls := api.find("POST", "/api/auth/me/ptero/api-keys")
-	if len(createCalls) != 2 {
-		t.Fatalf("panel key calls = %d, want 2 (one 400 then retry)", len(createCalls))
+	// The panel key arrived in the device-token approval; the CLI must not
+	// call the session-only billing panel-key endpoints with its new token.
+	if got := api.find("POST", "/api/auth/me/ptero/api-keys"); len(got) != 0 {
+		t.Errorf("CLI called the billing panel-key endpoint: %+v", got)
 	}
-	if createCalls[1].Auth != "Bearer "+token {
-		t.Errorf("panel key call auth = %q", createCalls[1].Auth)
-	}
-	if !strings.Contains(createCalls[1].Body, `"description":"zb CLI · test"`) {
-		t.Errorf("panel key body = %s", createCalls[1].Body)
-	}
-	if len(api.find("POST", "/api/auth/me/ptero/link")) != 1 {
-		t.Errorf("the account was not linked before the retry")
+	if got := api.find("POST", "/api/auth/me/ptero/link"); len(got) != 0 {
+		t.Errorf("CLI called the billing panel-link endpoint: %+v", got)
 	}
 
 	// Config saved, 0600, with the token and the panel key.
@@ -200,6 +179,57 @@ func TestDeviceLoginCreatesPanelKeyAndSavesConfig(t *testing.T) {
 	}
 	if cfg.UserEmail != "ghost@example.test" || cfg.TokenScope != "read" || cfg.TokenID != 5 {
 		t.Errorf("config = %+v", cfg)
+	}
+}
+
+// When the server says it could not mint the panel key, the CLI still saves
+// the billing login and tells the user how to fix the panel key later.
+func TestDeviceLoginPanelKeyErrorWarns(t *testing.T) {
+	api := newFakeAPI(t)
+	setupCLI(t, api)
+	token := "zbt_device_minted_token_abcdefghijklmnop"
+	api.json("POST", "/api/auth/device/code", 200, `{
+		"device_code":"dev-secret","user_code":"ABCD-EFGH",
+		"verification_uri":"https://zero-bot.net/device",
+		"verification_uri_complete":"https://zero-bot.net/device?code=ABCD-EFGH",
+		"expires_in":600,"interval":5}`)
+	api.json("POST", "/api/auth/device/token", 200, `{
+		"access_token":"`+token+`","token_type":"bearer","scope":"read",
+		"token_id":5,"prefix":"zbt_dev","name":"zb CLI · test",
+		"panel_key_requested":true,"panel_key_error":"The panel key could not be created.",
+		"user":{"id":3,"email":"ghost@example.test","username":"ghost"}}`)
+
+	if code := run([]string{"login", "--no-browser", "--name", "zb CLI · test"}); code != 0 {
+		t.Fatalf("login exit %d: %s", code, errText())
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BillingToken != token || cfg.PanelKey != "" {
+		t.Errorf("config = %+v", cfg)
+	}
+	if !strings.Contains(errText(), "panel API key was not created") || !strings.Contains(errText(), "panel link --key") {
+		t.Errorf("stderr did not explain the panel key failure: %s", errText())
+	}
+}
+
+// `zb panel link` without --key must refuse: creating a panel key needs the
+// browser sign-in (billing's panel-key endpoint is session-only).
+func TestPanelLinkWithoutKeyExplainsBrowserSignIn(t *testing.T) {
+	api := newFakeAPI(t)
+	setupCLI(t, api)
+	if err := saveConfig(&Config{BillingURL: api.srv.URL, BillingToken: "zbt_link_token_1234567890"}); err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"panel", "link"}); code != 1 {
+		t.Fatalf("panel link without --key exit %d, want 1", code)
+	}
+	if !strings.Contains(errText(), "zb login") || !strings.Contains(errText(), "--key ptlc_") {
+		t.Errorf("stderr = %s", errText())
+	}
+	if len(api.requests()) != 0 {
+		t.Errorf("made requests: %+v", api.requests())
 	}
 }
 
@@ -403,13 +433,16 @@ func TestBillingCommandsAndPanelKeyManagement(t *testing.T) {
 	api := newFakeAPI(t)
 	setupCLI(t, api)
 	token := "zbt_billing_cmd_token_1234567890"
+	panelKey := "ptlc_abcdefghijk0123456789abcdef0123456789abcdef"
 	if err := saveConfig(&Config{
 		BillingURL: api.srv.URL, PanelURL: api.srv.URL,
 		BillingToken: token, TokenID: 1, TokenPrefix: "zbt_bill",
+		PanelKey: panelKey, PanelKeyID: "ptlc_abcdefghijk",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	auth := "Bearer " + token
+	panelAuth := "Bearer " + panelKey
 
 	api.json("GET", "/api/servers", 200, `[{"id":11,"identifier":"srv1","name":"bot"}]`)
 	api.json("GET", "/api/servers/11", 200, `{"id":11,"identifier":"srv1"}`)
@@ -421,9 +454,10 @@ func TestBillingCommandsAndPanelKeyManagement(t *testing.T) {
 	api.json("GET", "/api/tickets/3", 200, `{"id":3,"subject":"help","replies":[]}`)
 	api.json("POST", "/api/tickets", 200, `{"id":4,"subject":"new"}`)
 	api.json("POST", "/api/tickets/3/replies", 200, `{"message":"ok"}`)
-	api.json("GET", "/api/auth/me/ptero/api-keys", 200, `{"keys":[{"identifier":"ptlc_abcdefghijk"}],"panelUrl":"https://panel.example.test"}`)
-	api.json("POST", "/api/auth/me/ptero/api-keys", 200, `{"key":{"identifier":"ptlc_zzzzzzzzzzz"},"token":"ptlc_zzzzzzzzzzzsecret","panelUrl":"https://panel.example.test"}`)
-	api.json("DELETE", "/api/auth/me/ptero/api-keys/ptlc_abcdefghijk", 200, `{"message":"API key revoked."}`)
+	// Panel API keys are managed through the panel client API with the panel key.
+	api.json("GET", "/api/client/account/api-keys", 200, `{"object":"list","data":[{"object":"api_key","attributes":{"identifier":"ptlc_abcdefghijk"}}]}`)
+	api.json("POST", "/api/client/account/api-keys", 200, `{"object":"api_key","attributes":{"identifier":"ptlc_zzzzzzzzzzz"},"meta":{"secret_token":"0123456789abcdef0123456789abcdef"}}`)
+	api.json("DELETE", "/api/client/account/api-keys/ptlc_abcdefghijk", 200, `{"message":"API key revoked."}`)
 
 	cases := [][]string{
 		{"servers"},
@@ -453,12 +487,24 @@ func TestBillingCommandsAndPanelKeyManagement(t *testing.T) {
 		{"GET", "/api/servers/11"},
 		{"GET", "/api/payment/invoices"},
 		{"GET", "/api/tickets/3"},
-		{"GET", "/api/auth/me/ptero/api-keys"},
 	} {
 		got := api.find(c.method, c.path)
 		if len(got) == 0 || got[0].Auth != auth {
 			t.Errorf("%s %s calls = %+v", c.method, c.path, got)
 		}
+	}
+	for _, c := range []struct{ method, path string }{
+		{"GET", "/api/client/account/api-keys"},
+		{"POST", "/api/client/account/api-keys"},
+		{"DELETE", "/api/client/account/api-keys/ptlc_abcdefghijk"},
+	} {
+		got := api.find(c.method, c.path)
+		if len(got) != 1 || got[0].Auth != panelAuth {
+			t.Errorf("panel key %s %s calls = %+v, want one call with the panel key", c.method, c.path, got)
+		}
+	}
+	if len(api.find("GET", "/api/auth/me/ptero/api-keys")) != 0 || len(api.find("POST", "/api/auth/me/ptero/api-keys")) != 0 || len(api.find("DELETE", "/api/auth/me/ptero/api-keys/ptlc_abcdefghijk")) != 0 {
+		t.Errorf("CLI called the session-only billing panel-key endpoints")
 	}
 
 	created := api.find("POST", "/api/tickets")
@@ -469,12 +515,9 @@ func TestBillingCommandsAndPanelKeyManagement(t *testing.T) {
 	if len(replies) != 1 || !strings.Contains(replies[0].Body, `"message":"ok"`) {
 		t.Errorf("ticket reply body = %+v", replies)
 	}
-	keyCreate := api.find("POST", "/api/auth/me/ptero/api-keys")
+	keyCreate := api.find("POST", "/api/client/account/api-keys")
 	if len(keyCreate) != 1 || !strings.Contains(keyCreate[0].Body, `"description":"ci"`) || !strings.Contains(keyCreate[0].Body, `203.0.113.7`) {
 		t.Errorf("panel key create body = %+v", keyCreate)
-	}
-	if len(api.find("DELETE", "/api/auth/me/ptero/api-keys/ptlc_abcdefghijk")) != 1 {
-		t.Errorf("panel key revoke was not sent")
 	}
 
 	// revoke needs --yes.
@@ -491,7 +534,7 @@ func TestPanelLinkWithKeyAndLogout(t *testing.T) {
 	}
 	key := "ptlc_abcdefghijk0123456789abcdef0123456789abcdef"
 	api.json("GET", "/api/client/account", 200, `{"object":"user","attributes":{"email":"c@example.test"}}`)
-	api.json("DELETE", "/api/auth/me/ptero/api-keys/ptlc_abcdefghijk", 200, `{"message":"API key revoked."}`)
+	api.json("DELETE", "/api/client/account/api-keys/ptlc_abcdefghijk", 200, `{"message":"API key revoked."}`)
 
 	if code := run([]string{"panel", "link", "--key", key}); code != 0 {
 		t.Fatalf("panel link --key exit %d: %s", code, errText())
@@ -508,7 +551,9 @@ func TestPanelLinkWithKeyAndLogout(t *testing.T) {
 		t.Errorf("account call = %+v", acct)
 	}
 
-	// A billing token present: panel logout revokes the key on the server.
+	// Billing token present too: panel logout revokes the panel key through
+	// the panel API with the key itself (billing's panel-key endpoint is
+	// session-only and cannot be called with a zbt_ token).
 	cfg.BillingToken = "zbt_link_token_1234567890"
 	if err := saveConfig(cfg); err != nil {
 		t.Fatal(err)
@@ -516,8 +561,12 @@ func TestPanelLinkWithKeyAndLogout(t *testing.T) {
 	if code := run([]string{"panel", "logout"}); code != 0 {
 		t.Fatalf("panel logout exit %d: %s", code, errText())
 	}
-	if len(api.find("DELETE", "/api/auth/me/ptero/api-keys/ptlc_abcdefghijk")) != 1 {
-		t.Errorf("panel logout did not revoke the key")
+	dels := api.find("DELETE", "/api/client/account/api-keys/ptlc_abcdefghijk")
+	if len(dels) != 1 || dels[0].Auth != "Bearer "+key {
+		t.Errorf("panel logout revoke calls = %+v, want one DELETE with the panel key", dels)
+	}
+	if len(api.find("DELETE", "/api/auth/me/ptero/api-keys/ptlc_abcdefghijk")) != 0 {
+		t.Errorf("panel logout called the session-only billing endpoint")
 	}
 	after, _ := loadConfig()
 	if after.PanelKey != "" || after.PanelKeyID != "" {

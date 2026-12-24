@@ -309,9 +309,13 @@ func cmdPanelKeys(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Panel client API keys are managed with the panel key itself
+	// (`/api/client/account/api-keys`); the billing dashboard's
+	// `/api/auth/me/ptero/api-keys` is session-only so a zbt_ token cannot
+	// mint or revoke one.
 	switch args[0] {
 	case "list":
-		raw, err := billingCall(cfg, "GET", "/api/auth/me/ptero/api-keys", nil)
+		raw, err := panelCall(cfg, "GET", "/api/client/account/api-keys", nil)
 		if err != nil {
 			return err
 		}
@@ -335,7 +339,7 @@ func cmdPanelKeys(args []string) error {
 		if len(ips) > 0 {
 			body["allowed_ips"] = ips
 		}
-		raw, err := billingCall(cfg, "POST", "/api/auth/me/ptero/api-keys", body)
+		raw, err := panelCall(cfg, "POST", "/api/client/account/api-keys", body)
 		if err != nil {
 			return err
 		}
@@ -352,7 +356,7 @@ func cmdPanelKeys(args []string) error {
 		if err := a.needYes("revoking a panel API key"); err != nil {
 			return err
 		}
-		raw, err := billingCall(cfg, "DELETE", "/api/auth/me/ptero/api-keys/"+escapePath(id), nil)
+		raw, err := panelCall(cfg, "DELETE", "/api/client/account/api-keys/"+escapePath(id), nil)
 		if err != nil {
 			return err
 		}
@@ -649,31 +653,20 @@ func cmdPanelLink(cfg *Config, args []string) error {
 		fmt.Fprintf(stderr, "✓ Panel key saved (%s)\n", cfg.PanelKeyID)
 		return printJSON(map[string]any{"linked": true, "identifier": cfg.PanelKeyID, "panelUrl": cfg.panelURL()})
 	}
-	if cfg.billingToken() == "" {
-		return errors.New("no billing login: run `zb login` first, or pass --key ptlc_...")
-	}
-	description := strings.TrimSpace(a.flags["description"])
-	if description == "" {
-		description = defaultDeviceName("")
-	}
-	if err := createAndSavePanelKey(cfg, description); err != nil {
-		return err
-	}
-	fmt.Fprintf(stderr, "✓ Panel API key ready (%s)\n", cfg.PanelKeyID)
-	return printJSON(map[string]any{"linked": true, "identifier": cfg.PanelKeyID, "panelUrl": cfg.panelURL()})
+	return errors.New("creating a panel key from the CLI needs the browser sign-in: run `zb login` and tick the panel key box, or create one in the panel and pass `--key ptlc_...`")
 }
 
 func cmdPanelLogout(cfg *Config) error {
 	revoked := false
-	if cfg.PanelKeyID != "" && cfg.billingToken() != "" {
-		if _, err := billingCall(cfg, "DELETE", "/api/auth/me/ptero/api-keys/"+escapePath(cfg.PanelKeyID), nil); err != nil {
+	if key := cfg.panelKey(); key != "" && cfg.PanelKeyID != "" {
+		if _, err := panelCallKey(cfg, key, "DELETE", "/api/client/account/api-keys/"+escapePath(cfg.PanelKeyID), nil); err != nil {
 			fmt.Fprintf(stderr, "! Could not revoke the panel key on the server: %v\n", err)
 		} else {
 			revoked = true
 		}
 	}
 	if !revoked && cfg.PanelKeyID != "" {
-		fmt.Fprintln(stderr, "! Revoke the key in Settings → Profile → Panel API Keys, or with `zb panel-keys revoke "+cfg.PanelKeyID+" --yes`")
+		fmt.Fprintln(stderr, "! Revoke the key in the panel (Settings → Profile → Panel API Keys), or with `zb panel-keys revoke "+cfg.PanelKeyID+" --yes`")
 	}
 	cfg.PanelKey = ""
 	cfg.PanelKeyID = ""

@@ -24,7 +24,7 @@ Sign in
   zb login [--no-browser] [--name NAME]   browser sign-in (device flow, like gh auth login)
   zb login --token zbt_... [--panel-key ptlc_...]
   zb auth status | zb auth logout
-  zb panel link [--key ptlc_...] [--description D] | zb panel logout
+  zb panel link --key ptlc_... | zb panel logout
 
 Billing (personal API token, read-only or full)
   zb me                                   your account
@@ -34,7 +34,7 @@ Billing (personal API token, read-only or full)
   zb tickets | zb ticket <id>             support tickets
   zb ticket create --subject S --message M [--priority low|medium|high] [--server ID]
   zb ticket reply <id> --message M
-  zb panel-keys list | create --description D [--ips a,b] | revoke <id> --yes
+  zb panel-keys list | create --description D [--ips a,b] | revoke <id> --yes   (panel key)
 
 Game panel (client API key)
   zb panel servers | zb panel server <id>

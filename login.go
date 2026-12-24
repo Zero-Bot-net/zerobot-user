@@ -36,15 +36,18 @@ type deviceCodeResponse struct {
 }
 
 type deviceTokenResponse struct {
-	AccessToken       string `json:"access_token"`
-	TokenType         string `json:"token_type"`
-	Scope             string `json:"scope"`
-	TokenID           int    `json:"token_id"`
-	Prefix            string `json:"prefix"`
-	Name              string `json:"name"`
-	PanelKeyRequested bool   `json:"panel_key_requested"`
-	PanelURL          string `json:"panelUrl"`
-	User              struct {
+	AccessToken        string `json:"access_token"`
+	TokenType          string `json:"token_type"`
+	Scope              string `json:"scope"`
+	TokenID            int    `json:"token_id"`
+	Prefix             string `json:"prefix"`
+	Name               string `json:"name"`
+	PanelKeyRequested  bool   `json:"panel_key_requested"`
+	PanelKey           string `json:"panel_key"`
+	PanelKeyIdentifier string `json:"panel_key_identifier"`
+	PanelKeyError      string `json:"panel_key_error"`
+	PanelURL           string `json:"panelUrl"`
+	User               struct {
 		ID       int    `json:"id"`
 		Email    string `json:"email"`
 		Username string `json:"username"`
@@ -174,6 +177,16 @@ func finishDeviceLogin(cfg *Config, raw []byte, sentName string) error {
 	if tr.PanelURL != "" && strings.TrimSpace(os.Getenv("ZB_PANEL_URL")) == "" {
 		cfg.PanelURL = strings.TrimRight(tr.PanelURL, "/")
 	}
+	// The panel key, when the browser asked for one, is minted by the
+	// billing server on this approval and returned once here. The CLI never
+	// calls the session-only panel-key endpoint with the new zbt_ token.
+	if tr.PanelKey != "" {
+		cfg.PanelKey = tr.PanelKey
+		cfg.PanelKeyID = tr.PanelKeyIdentifier
+		if cfg.PanelKeyID == "" && len(tr.PanelKey) >= 16 {
+			cfg.PanelKeyID = tr.PanelKey[:16]
+		}
+	}
 	if err := saveConfig(cfg); err != nil {
 		return fmt.Errorf("signed in, but could not save the config: %w", err)
 	}
@@ -185,64 +198,18 @@ func finishDeviceLogin(cfg *Config, raw []byte, sentName string) error {
 	fmt.Fprintf(stderr, "✓ Logged in as %s (%s token · %s)\n", tr.User.Email, scopeLabel, tr.Name)
 
 	if tr.PanelKeyRequested {
-		if err := createAndSavePanelKey(cfg, tr.Name); err != nil {
-			fmt.Fprintf(stderr, "! Signed in to billing, but the panel API key was not created: %v\n", err)
-			fmt.Fprintln(stderr, "  Create one later with `zb panel link`.")
-		} else {
+		switch {
+		case tr.PanelKey != "":
 			fmt.Fprintf(stderr, "✓ Panel API key ready (%s)\n", cfg.PanelKeyID)
+		case tr.PanelKeyError != "":
+			fmt.Fprintf(stderr, "! Signed in to billing, but the panel API key was not created: %s\n", tr.PanelKeyError)
+			fmt.Fprintln(stderr, "  Create one in the panel and save it with `zb panel link --key ptlc_...`.")
+		default:
+			fmt.Fprintln(stderr, "! Signed in to billing, but the panel API key was not created.")
+			fmt.Fprintln(stderr, "  Create one in the panel and save it with `zb panel link --key ptlc_...`.")
 		}
 	}
 	return nil
-}
-
-// createAndSavePanelKey asks billing to mint a panel client API key for this
-// account (POST /api/auth/me/ptero/api-keys, which calls the panel's
-// per-user key routes), linking the panel account first when it is not
-// linked yet, and saves the key in the config.
-func createAndSavePanelKey(cfg *Config, description string) error {
-	description = strings.TrimSpace(description)
-	if description == "" {
-		description = defaultDeviceName("")
-	}
-	body := map[string]any{"description": description}
-	raw, err := billingCall(cfg, "POST", "/api/auth/me/ptero/api-keys", body)
-	if err != nil && isUnlinkedPanelAccount(err) {
-		if _, lerr := billingCall(cfg, "POST", "/api/auth/me/ptero/link", nil); lerr != nil {
-			return fmt.Errorf("link the panel account: %w", lerr)
-		}
-		raw, err = billingCall(cfg, "POST", "/api/auth/me/ptero/api-keys", body)
-	}
-	if err != nil {
-		return err
-	}
-	var out struct {
-		Key struct {
-			Identifier string `json:"identifier"`
-		} `json:"key"`
-		Token    string `json:"token"`
-		PanelURL string `json:"panelUrl"`
-	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return err
-	}
-	if out.Token == "" {
-		return errors.New("the billing API answered without a key")
-	}
-	cfg.PanelKey = out.Token
-	cfg.PanelKeyID = out.Key.Identifier
-	if cfg.PanelKeyID == "" && len(out.Token) >= 16 {
-		cfg.PanelKeyID = out.Token[:16]
-	}
-	if out.PanelURL != "" && strings.TrimSpace(os.Getenv("ZB_PANEL_URL")) == "" {
-		cfg.PanelURL = strings.TrimRight(out.PanelURL, "/")
-	}
-	return saveConfig(cfg)
-}
-
-func isUnlinkedPanelAccount(err error) bool {
-	var ae *apiError
-	return errors.As(err, &ae) && ae.Status == 400 &&
-		strings.Contains(strings.ToLower(ae.Message), "no linked pterodactyl account")
 }
 
 func manualLogin(cfg *Config, token, panelKey, panelURL string) error {

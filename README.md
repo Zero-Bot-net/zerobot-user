@@ -41,17 +41,20 @@ zb login --token zbt_...  # CI: paste a token from Settings → Security → API
 ```
 
 The browser page (`/device`) asks you to approve the code, choose **Read-only**
-or **Full access**, and optionally tick **Also create a game-panel API key**
-(billing then creates a `ptlc_` key for the linked panel account and the CLI
-saves it).
+or **Full access**, and optionally tick **Also create a game-panel API key**.
+The server mints the `ptlc_` key on the approval itself and returns it once to
+the CLI, which saves it; the billing token is never used to create a panel key.
 
 ```bash
 zb auth status                 # who am I, which scope, is a panel key saved
 zb auth logout                 # revoke the billing token on the server + remove locally
-zb panel link                  # create/save a panel key using the billing token
-zb panel link --key ptlc_...   # or save an existing panel key
-zb panel logout                # revoke the panel key on the server + remove locally
+zb panel link --key ptlc_...   # verify and save an existing panel key
+zb panel logout                # revoke the panel key on the panel + remove locally
 ```
+
+To get a new panel key: run `zb login` and tick the panel key box, or create
+one in the panel (Settings → Profile → Panel API Keys) and save it with
+`zb panel link --key ptlc_...`.
 
 Credentials are saved in `~/.config/zb/config.json` (mode `0600`, directory
 `0700`) and are never printed. Environment variables win over the file:
@@ -75,6 +78,11 @@ zb invoices | zb invoice <id>
 zb tickets | zb ticket <id>
 zb ticket create --subject "..." --message "..." [--priority low|medium|high] [--server <id>]
 zb ticket reply <id> --message "..."
+```
+
+Panel API keys (using the panel key, through the panel's client API):
+
+```bash
 zb panel-keys list
 zb panel-keys create --description "..." [--ips 203.0.113.7,198.51.100.0/24]
 zb panel-keys revoke <identifier> --yes
@@ -117,8 +125,9 @@ If a console command itself starts with `--`, put `--` before it:
 - A **Read-only** token can only send GET requests; the server answers 403 to
   anything else. Make a **Full access** token when the agent must change,
   purchase or delete.
-- Tokens cannot manage tokens, approve CLI sign-ins, change the password/email/
-  MFA, or reach the admin or reseller API.
+- Tokens cannot manage tokens or panel API keys, approve CLI sign-ins, change
+  the password/email/MFA, or reach the admin or reseller API. Panel keys are
+  managed with the panel key itself (`zb panel-keys ...`).
 - Password change, password reset and role change revoke every token.
 - Revoke any token from **Settings → Security → API Tokens**.
 - Never echo a token or key; `zb auth status` shows only prefixes.
