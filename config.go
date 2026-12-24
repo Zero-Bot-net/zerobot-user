@@ -67,23 +67,38 @@ func loadConfig() (*Config, error) {
 }
 
 // saveConfig writes the config file mode 0600 (directory 0700), creating it
-// if needed. It writes a temp file in the same directory and renames it, so
-// a crash never leaves a half-written config.
+// if needed. It writes a fresh temp file in the same directory (O_EXCL, mode
+// 0600, random name) and renames it, so a crash never leaves a half-written
+// config and two `zb` processes cannot corrupt the file or follow a symlink.
 func saveConfig(c *Config) error {
 	path := configPath()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	raw, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(raw, '\n'), 0o600); err != nil {
+	f, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
-		_ = os.Remove(tmp)
+	tmp := f.Name()
+	defer os.Remove(tmp) // harmless after a successful rename
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(append(raw, '\n')); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)

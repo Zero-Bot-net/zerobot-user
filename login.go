@@ -106,7 +106,13 @@ func deviceLogin(cfg *Config, name string, noBrowser bool) error {
 	}
 
 	fmt.Fprintf(stderr, "! First copy your one-time code: %s\n", dc.UserCode)
-	if !noBrowser && openBrowser(target) {
+	opened := false
+	if !noBrowser {
+		if safe, ok := verificationTarget(cfg.billingURL(), target); ok {
+			opened = openBrowser(safe)
+		}
+	}
+	if opened {
 		fmt.Fprintf(stderr, "✓ Opening %s in your browser — approve the sign-in there\n", target)
 	} else {
 		fmt.Fprintf(stderr, "  Open this page and approve the sign-in:\n  %s\n", target)
@@ -244,11 +250,13 @@ func manualLogin(cfg *Config, token, panelKey, panelURL string) error {
 	if !strings.HasPrefix(token, "zbt_") {
 		return errors.New("that does not look like a zb token (a personal API token starts with zbt_)")
 	}
-	cfg.BillingToken = token
-	raw, err := billingCall(cfg, "GET", "/api/auth/me", nil)
+	// Verify the pasted token itself (not an env token that may already be
+	// set), then save it.
+	raw, err := billingCallToken(cfg, token, "GET", "/api/auth/me", nil)
 	if err != nil {
 		return fmt.Errorf("the billing API did not accept that token: %w", err)
 	}
+	cfg.BillingToken = token
 	var me struct {
 		Email    string `json:"email"`
 		Username string `json:"username"`
@@ -272,11 +280,10 @@ func manualLogin(cfg *Config, token, panelKey, panelURL string) error {
 
 	if strings.TrimSpace(panelKey) != "" {
 		key := strings.TrimSpace(panelKey)
-		cfg.PanelKey = key
-		if _, err := panelCall(cfg, "GET", "/api/client/account", nil); err != nil {
-			cfg.PanelKey = ""
+		if _, err := panelCallKey(cfg, key, "GET", "/api/client/account", nil); err != nil {
 			return fmt.Errorf("the panel did not accept that key: %w", err)
 		}
+		cfg.PanelKey = key
 		cfg.PanelKeyID = key
 		if len(cfg.PanelKeyID) > 16 {
 			cfg.PanelKeyID = cfg.PanelKeyID[:16]
@@ -289,9 +296,33 @@ func manualLogin(cfg *Config, token, panelKey, panelURL string) error {
 	return nil
 }
 
+// verificationTarget checks that the URL the billing API returned is an
+// http(s) URL on the same host as the billing API itself, so a wrong or
+// hostile endpoint cannot hand a file:// URL or an option-like string to the
+// desktop opener.
+func verificationTarget(billingURL, target string) (string, bool) {
+	bu, err := url.Parse(billingURL)
+	if err != nil || bu.Host == "" {
+		return "", false
+	}
+	u, err := url.Parse(target)
+	if err != nil || u.Host == "" || !strings.EqualFold(u.Host, bu.Host) {
+		return "", false
+	}
+	if u.Scheme != "https" && !(u.Scheme == "http" && isLoopbackHost(u.Hostname())) {
+		return "", false
+	}
+	return u.String(), true
+}
+
 // openBrowser opens url in the desktop browser, if there is one. Returns
 // false when no browser could be started, so the caller prints the URL.
 func openBrowser(target string) bool {
+	u, err := url.Parse(target)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	target = u.String()
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
@@ -339,13 +370,16 @@ func authStatus() error {
 		"panelKey":   cfg.panelKey() != "",
 	}
 	if tok != "" {
-		out["email"] = cfg.UserEmail
-		out["tokenPrefix"] = cfg.TokenPrefix
-		out["scope"] = cfg.TokenScope
-		out["tokenId"] = cfg.TokenID
-		out["tokenName"] = cfg.TokenName
 		if os.Getenv("ZB_BILLING_TOKEN") != "" {
+			// The env token decides who we are; the config file's identity
+			// fields belong to another (maybe different) account.
 			out["fromEnv"] = "ZB_BILLING_TOKEN"
+		} else {
+			out["email"] = cfg.UserEmail
+			out["tokenPrefix"] = cfg.TokenPrefix
+			out["scope"] = cfg.TokenScope
+			out["tokenId"] = cfg.TokenID
+			out["tokenName"] = cfg.TokenName
 		}
 	}
 	if cfg.PanelKeyID != "" {

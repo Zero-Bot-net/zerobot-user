@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -30,7 +32,13 @@ func parseArgs(raw []string, valueFlags, boolFlags []string) (*argParser, error)
 	a := &argParser{flags: map[string]string{}, bools: map[string]bool{}}
 	for i := 0; i < len(raw); i++ {
 		s := raw[i]
-		if !strings.HasPrefix(s, "--") || s == "--" {
+		if s == "--" {
+			// Everything after -- is positional, so a console command can
+			// contain its own --flags.
+			a.pos = append(a.pos, raw[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(s, "--") {
 			a.pos = append(a.pos, s)
 			continue
 		}
@@ -252,8 +260,8 @@ func ticketCreate(args []string) error {
 		body["priority"] = p
 	}
 	if s := strings.TrimSpace(a.flags["server"]); s != "" {
-		var id int
-		if _, err := fmt.Sscanf(s, "%d", &id); err != nil || id <= 0 {
+		id, err := strconv.Atoi(s)
+		if err != nil || id <= 0 {
 			return errors.New("--server must be a numeric server id")
 		}
 		body["serverId"] = id
@@ -476,6 +484,21 @@ func panelGet(cfg *Config, args []string, path string) error {
 	return printRawJSON(raw)
 }
 
+// unsafeDeletePath says whether a path the user asked to delete could wipe
+// the whole server or step outside the server's root.
+func unsafeDeletePath(p string) bool {
+	t := strings.TrimSpace(p)
+	if t == "" || t == "/" || t == "." || t == ".." {
+		return true
+	}
+	for _, seg := range strings.Split(strings.ReplaceAll(t, "\\", "/"), "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 func cmdPanelFiles(cfg *Config, args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: zb panel files ls|read|write|delete <server> ...")
@@ -540,9 +563,17 @@ func cmdPanelFiles(cfg *Config, args []string) error {
 		}
 		var content []byte
 		if from := strings.TrimSpace(a.flags["from"]); from != "" {
-			content, err = os.ReadFile(from)
+			f, err := os.Open(from)
 			if err != nil {
 				return fmt.Errorf("read %s: %w", from, err)
+			}
+			defer f.Close()
+			content, err = io.ReadAll(io.LimitReader(f, (64<<20)+1))
+			if err != nil {
+				return fmt.Errorf("read %s: %w", from, err)
+			}
+			if len(content) > 64<<20 {
+				return fmt.Errorf("read %s: file is larger than 64 MiB", from)
 			}
 		} else if c, ok := a.flags["content"]; ok {
 			content = []byte(c)
@@ -573,6 +604,11 @@ func cmdPanelFiles(cfg *Config, args []string) error {
 			return err
 		}
 		files := a.pos[1:]
+		for _, f := range files {
+			if unsafeDeletePath(f) {
+				return fmt.Errorf("refusing to delete %q: pass a concrete file or folder path inside the server", f)
+			}
+		}
 		raw, err := panelCall(cfg, "POST", "/api/client/servers/"+escapePath(id)+"/files/delete", map[string]any{
 			"root":  "/",
 			"files": files,
@@ -599,11 +635,10 @@ func cmdPanelLink(cfg *Config, args []string) error {
 		if !strings.HasPrefix(key, "ptlc_") {
 			return errors.New("that does not look like a panel client API key (it starts with ptlc_)")
 		}
-		cfg.PanelKey = key
-		if _, err := panelCall(cfg, "GET", "/api/client/account", nil); err != nil {
-			cfg.PanelKey = ""
+		if _, err := panelCallKey(cfg, key, "GET", "/api/client/account", nil); err != nil {
 			return fmt.Errorf("the panel did not accept that key: %w", err)
 		}
+		cfg.PanelKey = key
 		cfg.PanelKeyID = key
 		if len(cfg.PanelKeyID) > 16 {
 			cfg.PanelKeyID = cfg.PanelKeyID[:16]

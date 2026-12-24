@@ -552,3 +552,176 @@ func TestEnvOverridesConfig(t *testing.T) {
 		t.Errorf("effective config = %s / %s", cfg.billingURL(), cfg.panelKey())
 	}
 }
+
+func TestManualLoginVerifiesThePastedTokenEvenWhenEnvIsSet(t *testing.T) {
+	api := newFakeAPI(t)
+	setupCLI(t, api)
+	t.Setenv("ZB_BILLING_TOKEN", "zbt_env_old_token_1234567890")
+	pasted := "zbt_pasted_new_token_1234567890"
+	api.on("GET", "/api/auth/me", func(w http.ResponseWriter, r *http.Request, _ string) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") != "Bearer "+pasted {
+			w.WriteHeader(401)
+			_, _ = w.Write([]byte(`{"message":"Unauthenticated."}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":3,"email":"pasted@example.test","username":"pasted"}`))
+	})
+	if code := run([]string{"login", "--token", pasted}); code != 0 {
+		t.Fatalf("login exit %d: %s", code, errText())
+	}
+	got := api.find("GET", "/api/auth/me")
+	if len(got) != 1 || got[0].Auth != "Bearer "+pasted {
+		t.Errorf("verification call = %+v, want the pasted token", got)
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BillingToken != pasted || cfg.UserEmail != "pasted@example.test" {
+		t.Errorf("config = %+v", cfg)
+	}
+}
+
+func TestManualLoginRejectedTokenIsNotSaved(t *testing.T) {
+	api := newFakeAPI(t)
+	setupCLI(t, api)
+	api.json("GET", "/api/auth/me", 401, `{"message":"Unauthenticated."}`)
+	if code := run([]string{"login", "--token", "zbt_rejected_token_1234567890"}); code != 1 {
+		t.Fatalf("rejected login exit %d", code)
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BillingToken != "" {
+		t.Errorf("a rejected token was saved: %+v", cfg)
+	}
+}
+
+func TestFilesDeleteRefusesWholeRootAndTraversal(t *testing.T) {
+	api := newFakeAPI(t)
+	setupCLI(t, api)
+	if err := saveConfig(&Config{BillingURL: api.srv.URL, PanelURL: api.srv.URL, PanelKey: "ptlc_abcdefghijk0123456789abcdef0123456789abcdef"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"/", ".", "..", "../secret", "a/../b"} {
+		if code := run([]string{"panel", "files", "delete", "srv1", bad, "--yes"}); code != 1 {
+			t.Errorf("deleting %q: exit %d", bad, code)
+		}
+	}
+	if n := len(api.find("POST", "/api/client/servers/srv1/files/delete")); n != 0 {
+		t.Errorf("an unsafe delete was sent (%d calls)", n)
+	}
+}
+
+func TestPanelCommandKeepsFlagsAfterDoubleDash(t *testing.T) {
+	api := newFakeAPI(t)
+	setupCLI(t, api)
+	if err := saveConfig(&Config{BillingURL: api.srv.URL, PanelURL: api.srv.URL, PanelKey: "ptlc_abcdefghijk0123456789abcdef0123456789abcdef"}); err != nil {
+		t.Fatal(err)
+	}
+	api.json("POST", "/api/client/servers/srv1/command", 204, ``)
+	if code := run([]string{"panel", "command", "srv1", "--", "time", "set", "--day"}); code != 0 {
+		t.Fatalf("exit %d: %s", code, errText())
+	}
+	got := api.find("POST", "/api/client/servers/srv1/command")
+	if len(got) != 1 || !strings.Contains(got[0].Body, `"command":"time set --day"`) {
+		t.Errorf("command calls = %+v", got)
+	}
+}
+
+func TestTicketServerIdMustBeASingleNumber(t *testing.T) {
+	api := newFakeAPI(t)
+	setupCLI(t, api)
+	if err := saveConfig(&Config{BillingURL: api.srv.URL, BillingToken: "zbt_ticket_token_1234567890"}); err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"ticket", "create", "--subject", "s", "--message", "m", "--server", "11abc"}); code != 1 {
+		t.Fatalf("exit %d", code)
+	}
+	if n := len(api.find("POST", "/api/tickets")); n != 0 {
+		t.Errorf("a ticket with a bad server id was sent")
+	}
+}
+
+func TestPlainHTTPBaseURLIsRefused(t *testing.T) {
+	api := newFakeAPI(t)
+	setupCLI(t, api)
+	if err := saveConfig(&Config{BillingURL: api.srv.URL, BillingToken: "zbt_http_token_1234567890"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ZB_BILLING_URL", "http://billing.example.test")
+	if code := run([]string{"servers"}); code != 1 {
+		t.Fatalf("exit %d", code)
+	}
+	if !strings.Contains(errText(), "https") {
+		t.Errorf("stderr = %s", errText())
+	}
+}
+
+func TestVerificationTargetRejectsOtherHostsAndSchemes(t *testing.T) {
+	billing := "https://zero-bot.net"
+	for _, u := range []string{"https://zero-bot.net/device?code=ABCD", "https://ZERO-BOT.NET/device"} {
+		if _, good := verificationTarget(billing, u); !good {
+			t.Errorf("verificationTarget(%q) rejected", u)
+		}
+	}
+	for _, u := range []string{"file:///tmp/x", "https://evil.example/device", "http://zero-bot.net/device", "-flag", "javascript:alert(1)", ""} {
+		if got, good := verificationTarget(billing, u); good {
+			t.Errorf("verificationTarget(%q) = %q, want rejected", u, got)
+		}
+	}
+}
+
+func TestAuthStatusHidesConfigIdentityWhenEnvTokenIsSet(t *testing.T) {
+	api := newFakeAPI(t)
+	setupCLI(t, api)
+	if err := saveConfig(&Config{BillingURL: api.srv.URL, BillingToken: "zbt_cfg_token_1234567890", UserEmail: "cfg@example.test", TokenScope: "full"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ZB_BILLING_TOKEN", "zbt_env_token_1234567890")
+	if code := run([]string{"auth", "status"}); code != 0 {
+		t.Fatalf("exit %d: %s", code, errText())
+	}
+	var status map[string]any
+	if err := json.Unmarshal([]byte(outText()), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status["fromEnv"] != "ZB_BILLING_TOKEN" {
+		t.Errorf("status = %v", status)
+	}
+	if _, ok := status["email"]; ok {
+		t.Errorf("status showed the config identity under an env token: %v", status)
+	}
+}
+
+func TestSaveConfigIsAtomicAcrossConcurrentWriters(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("ZB_CONFIG", filepath.Join(dir, "zb", "config.json"))
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if err := saveConfig(&Config{BillingToken: "zbt_token_1234567890", TokenID: i}); err != nil {
+				t.Errorf("saveConfig %d: %v", i, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("config after concurrent writes: %v", err)
+	}
+	if cfg.BillingToken != "zbt_token_1234567890" {
+		t.Errorf("config = %+v", cfg)
+	}
+	info, err := os.Stat(filepath.Join(dir, "zb", "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %o, want 600", info.Mode().Perm())
+	}
+}
